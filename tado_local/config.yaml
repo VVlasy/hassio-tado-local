@@ -1,5 +1,5 @@
 name: "Tado Local"
-version: "0.0.1-alpha.11"
+version: "0.0.1-alpha.12"
 slug: "tado_local"
 description: "Manage TADO devices locally via HomeKit bridge"
 url: "https://github.com/VVlasy/hassio-tado-local"

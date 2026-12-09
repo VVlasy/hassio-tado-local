@@ -80,6 +80,28 @@ The add-on exposes a REST API on port 4407 (accessible via Ingress). Example end
 
 See the interactive API documentation at `/docs` when the add-on is running.
 
+### Energy IQ meter readings (patch 0002)
+
+Sends meter readings to tado° Energy IQ through the cloud login the add-on
+already holds (one cloud API call per request):
+
+- `GET /energyiq/meter-readings`: list readings stored at tado°
+- `POST /energyiq/meter-readings` with `{"reading": 15397, "date": "2026-12-09"}`:
+  add one reading. `reading` is the cumulative meter value; decimals are
+  dropped. `date` is optional and defaults to today.
+
+Set Energy IQ to **Meter readings** (and the unit) in the tado° app first.
+tado° accepts one reading per calendar day. Example for Home Assistant:
+
+```yaml
+rest_command:
+  tado_energyiq_meter_reading:
+    url: "http://<addon-host>:4407/energyiq/meter-readings"
+    method: POST
+    content_type: "application/json"
+    payload: '{"reading": {{ reading | int }}}'
+```
+
 ## Data Storage
 
 The add-on stores its database in Home Assistant's config directory:

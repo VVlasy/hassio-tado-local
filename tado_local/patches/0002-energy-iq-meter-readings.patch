@@ -1,0 +1,238 @@
+From: Claude
+Subject: Add Energy IQ meter-reading endpoints (GET/POST /energyiq/meter-readings)
+
+diff --git a/tado_local/cloud.py b/tado_local/cloud.py
+index d6eb677..cd8e15b 100644
+--- a/tado_local/cloud.py
++++ b/tado_local/cloud.py
+@@ -1004,6 +1004,47 @@ class TadoCloudAPI:
+         """
+         return await self._fetch_with_cache('deviceList', cache_lifetime_hours=4.0, force_refresh=force_refresh)
+ 
++    # ========================================================================
++    # Energy IQ (energy-insights.tado.com)
++    # ========================================================================
++
++    EIQ_BASE_URL = "https://energy-insights.tado.com/api"
++
++    async def _eiq_request(self, method: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
++        """Call the Energy IQ meterReadings endpoint for this home.
++
++        Returns a dict with 'status' (HTTP code) and 'data' (parsed JSON or text).
++        Raises RuntimeError when not authenticated or no home_id is known.
++        """
++        if aiohttp is None:
++            raise RuntimeError("aiohttp not installed")
++        if not self.home_id:
++            raise RuntimeError("No Tado home_id known (cloud not authenticated yet)")
++
++        headers = await self.get_headers()
++        url = f"{self.EIQ_BASE_URL}/homes/{self.home_id}/meterReadings"
++        async with aiohttp.ClientSession() as session:
++            async with session.request(method, url, headers=headers, json=payload) as resp:
++                self._update_rate_limit(resp.headers)
++                text = await resp.text()
++                try:
++                    data = json.loads(text) if text else None
++                except ValueError:
++                    data = text
++                return {"status": resp.status, "data": data}
++
++    async def get_eiq_meter_readings(self) -> Dict[str, Any]:
++        """List Energy IQ meter readings stored at Tado."""
++        return await self._eiq_request("GET")
++
++    async def add_eiq_meter_reading(self, reading: int, reading_date: str) -> Dict[str, Any]:
++        """Add one Energy IQ meter reading (whole number, m3 or kWh as set in the app).
++
++        Tado accepts one reading per calendar day.
++        """
++        logger.info(f"Energy IQ: adding meter reading {reading} for {reading_date}")
++        return await self._eiq_request("POST", {"date": reading_date, "reading": reading})
++
+     async def refresh_all_cache(self):
+         """Refresh all cached endpoints from Tado Cloud API."""
+         logger.info("Refreshing all Tado Cloud API cache...")
+diff --git a/tado_local/routes.py b/tado_local/routes.py
+index a79acb5..c69b2dd 100644
+--- a/tado_local/routes.py
++++ b/tado_local/routes.py
+@@ -2189,4 +2189,70 @@ def register_routes(app: FastAPI, get_tado_api):
+             logger.error(f"Error refreshing cloud data: {e}")
+             raise HTTPException(status_code=500, detail=f"Failed to refresh cloud data: {str(e)}")
+ 
++    # ------------------------------------------------------------------
++    # Energy IQ meter readings (Tado cloud, energy-insights.tado.com)
++    # ------------------------------------------------------------------
++
++    def _eiq_cloud():
++        tado_api = get_tado_api()
++        cloud_api = getattr(tado_api, 'cloud_api', None)
++        if not cloud_api:
++            raise HTTPException(status_code=503, detail="Cloud API not available")
++        if not cloud_api.is_authenticated():
++            raise HTTPException(status_code=401, detail="Not authenticated with Tado Cloud API")
++        return cloud_api
++
++    def _eiq_response(result):
++        code = result.get("status", 500)
++        if 200 <= code < 300:
++            return {"success": True, "status": code, "data": result.get("data")}
++        raise HTTPException(status_code=502 if code >= 500 else code,
++                            detail={"tado_status": code, "tado_response": result.get("data")})
++
++    @app.get("/energyiq/meter-readings", tags=["Energy IQ"])
++    async def get_eiq_meter_readings(api_key: Optional[str] = Depends(get_api_key)):
++        """List the Energy IQ meter readings stored at Tado (one cloud API call)."""
++        cloud_api = _eiq_cloud()
++        try:
++            return _eiq_response(await cloud_api.get_eiq_meter_readings())
++        except RuntimeError as e:
++            raise HTTPException(status_code=503, detail=str(e))
++
++    @app.post("/energyiq/meter-readings", tags=["Energy IQ"])
++    async def add_eiq_meter_reading(request: Request, api_key: Optional[str] = Depends(get_api_key)):
++        """
++        Add an Energy IQ meter reading (one cloud API call).
++
++        JSON body: {"reading": 15397, "date": "2026-12-09"}
++        - reading: cumulative meter value; decimals are dropped (Tado needs a whole number)
++        - date: optional, YYYY-MM-DD, defaults to today (local time)
++
++        Energy IQ must be set to "Meter readings" in the Tado app. Tado accepts
++        one reading per calendar day.
++        """
++        from datetime import date as _date, datetime as _dt
++        try:
++            body = await request.json()
++        except Exception:
++            raise HTTPException(status_code=400, detail="Body must be JSON")
++        if not isinstance(body, dict) or "reading" not in body:
++            raise HTTPException(status_code=400, detail="'reading' is required")
++        try:
++            reading = int(float(body["reading"]))
++        except (TypeError, ValueError):
++            raise HTTPException(status_code=400, detail="'reading' must be a number")
++        if reading < 0:
++            raise HTTPException(status_code=400, detail="'reading' must not be negative")
++        reading_date = body.get("date") or _date.today().isoformat()
++        try:
++            _dt.strptime(reading_date, "%Y-%m-%d")
++        except (TypeError, ValueError):
++            raise HTTPException(status_code=400, detail="'date' must be YYYY-MM-DD")
++
++        cloud_api = _eiq_cloud()
++        try:
++            return _eiq_response(await cloud_api.add_eiq_meter_reading(reading, reading_date))
++        except RuntimeError as e:
++            raise HTTPException(status_code=503, detail=str(e))
++
+     return app
+diff --git a/tests/test_energyiq.py b/tests/test_energyiq.py
+new file mode 100644
+index 0000000..73f41c2
+--- /dev/null
++++ b/tests/test_energyiq.py
+@@ -0,0 +1,102 @@
++import pytest
++from aiohttp import web
++from fastapi.testclient import TestClient
++
++from tado_local.cloud import TadoCloudAPI
++from tado_local.routes import create_app, register_routes
++
++
++class FakeCloud:
++    def __init__(self, status=200, authed=True):
++        self.status = status
++        self.authed = authed
++        self.calls = []
++
++    def is_authenticated(self):
++        return self.authed
++
++    async def add_eiq_meter_reading(self, reading, reading_date):
++        self.calls.append((reading, reading_date))
++        return {"status": self.status, "data": {"date": reading_date, "reading": reading}}
++
++    async def get_eiq_meter_readings(self):
++        return {"status": self.status, "data": {"readings": []}}
++
++
++class FakeApi:
++    def __init__(self, cloud):
++        self.cloud_api = cloud
++
++
++def client(cloud):
++    app = create_app()
++    register_routes(app, lambda: FakeApi(cloud))
++    return TestClient(app)
++
++
++def test_post_reading_rounds_down_and_defaults_date():
++    cloud = FakeCloud()
++    r = client(cloud).post("/energyiq/meter-readings", json={"reading": "15397.8"})
++    assert r.status_code == 200, r.text
++    assert cloud.calls[0][0] == 15397
++    assert len(cloud.calls[0][1]) == 10
++
++
++def test_post_reading_with_date():
++    cloud = FakeCloud()
++    r = client(cloud).post("/energyiq/meter-readings", json={"reading": 5, "date": "2026-12-09"})
++    assert r.status_code == 200
++    assert cloud.calls == [(5, "2026-12-09")]
++
++
++@pytest.mark.parametrize("body", [{}, {"reading": "x"}, {"reading": -1}, {"reading": 1, "date": "9.12.2026"}])
++def test_post_reading_validation(body):
++    cloud = FakeCloud()
++    r = client(cloud).post("/energyiq/meter-readings", json=body)
++    assert r.status_code == 400
++    assert cloud.calls == []
++
++
++def test_tado_error_is_passed_through():
++    r = client(FakeCloud(status=422)).post("/energyiq/meter-readings", json={"reading": 1})
++    assert r.status_code == 422
++
++
++def test_not_authenticated():
++    r = client(FakeCloud(authed=False)).get("/energyiq/meter-readings")
++    assert r.status_code == 401
++
++
++@pytest.mark.asyncio
++async def test_cloud_request_hits_meterreadings(tmp_path):
++    seen = {}
++
++    async def handler(request):
++        seen["method"] = request.method
++        seen["path"] = request.path
++        seen["auth"] = request.headers.get("Authorization")
++        seen["body"] = await request.json()
++        return web.json_response({"id": "abc"})
++
++    app = web.Application()
++    app.router.add_post("/api/homes/{home}/meterReadings", handler)
++    runner = web.AppRunner(app)
++    await runner.setup()
++    site = web.TCPSite(runner, "127.0.0.1", 0)
++    await site.start()
++    port = site._server.sockets[0].getsockname()[1]
++    try:
++        cloud = TadoCloudAPI.__new__(TadoCloudAPI)
++        cloud.home_id = 42
++        cloud.EIQ_BASE_URL = f"http://127.0.0.1:{port}/api"
++
++        async def headers():
++            return {"Authorization": "Bearer t", "Content-Type": "application/json"}
++        cloud.get_headers = headers
++        cloud._update_rate_limit = lambda h: None
++        res = await cloud.add_eiq_meter_reading(15397, "2026-12-09")
++    finally:
++        await runner.cleanup()
++    assert res["status"] == 200
++    assert seen == {"method": "POST", "path": "/api/homes/42/meterReadings",
++                    "auth": "Bearer t", "body": {"date": "2026-12-09", "reading": 15397}}

@@ -1,11 +1,20 @@
-From: Claude
-Subject: Add Energy IQ meter-reading endpoints (GET/POST /energyiq/meter-readings)
+From 35a9f29f04539a31934b20e00ca787464721fbee Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 9 Dec 2026 23:46:09 +0000
+Subject: [PATCH 2/3] Energy IQ meter readings endpoint
+
+---
+ tado_local/cloud.py    |  41 +++++++++++++++++
+ tado_local/routes.py   |  68 ++++++++++++++++++++++++++-
+ tests/test_energyiq.py | 102 +++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 210 insertions(+), 1 deletion(-)
+ create mode 100644 tests/test_energyiq.py
 
 diff --git a/tado_local/cloud.py b/tado_local/cloud.py
-index d6eb677..cd8e15b 100644
+index 84f5a4a..594209a 100644
 --- a/tado_local/cloud.py
 +++ b/tado_local/cloud.py
-@@ -1004,6 +1004,47 @@ class TadoCloudAPI:
+@@ -1152,6 +1152,47 @@ class TadoCloudAPI:
          """
          return await self._fetch_with_cache('deviceList', cache_lifetime_hours=4.0, force_refresh=force_refresh)
  
@@ -54,12 +63,21 @@ index d6eb677..cd8e15b 100644
          """Refresh all cached endpoints from Tado Cloud API."""
          logger.info("Refreshing all Tado Cloud API cache...")
 diff --git a/tado_local/routes.py b/tado_local/routes.py
-index a79acb5..c69b2dd 100644
+index c415bef..d0ade92 100644
 --- a/tado_local/routes.py
 +++ b/tado_local/routes.py
-@@ -2189,4 +2189,70 @@ def register_routes(app: FastAPI, get_tado_api):
-             logger.error(f"Error refreshing cloud data: {e}")
-             raise HTTPException(status_code=500, detail=f"Failed to refresh cloud data: {str(e)}")
+@@ -25,7 +25,7 @@ import time
+ from pathlib import Path
+ from typing import Optional
+ 
+-from fastapi import FastAPI, HTTPException, Depends, status
++from fastapi import FastAPI, HTTPException, Depends, status, Request
+ from fastapi.responses import StreamingResponse, FileResponse, PlainTextResponse
+ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+ from fastapi.staticfiles import StaticFiles
+@@ -2106,4 +2106,70 @@ def register_routes(app: FastAPI, get_tado_api):
+ 
+         return tado_api.state_manager.purge_device_history(days)
  
 +    # ------------------------------------------------------------------
 +    # Energy IQ meter readings (Tado cloud, energy-insights.tado.com)
@@ -236,3 +254,6 @@ index 0000000..73f41c2
 +    assert res["status"] == 200
 +    assert seen == {"method": "POST", "path": "/api/homes/42/meterReadings",
 +                    "auth": "Bearer t", "body": {"date": "2026-12-09", "reading": 15397}}
+-- 
+2.43.0
+

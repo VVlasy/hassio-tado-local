@@ -1,5 +1,5 @@
 name: "Tado Local"
-version: "0.0.1-alpha.12"
+version: "0.0.1-alpha.13"
 slug: "tado_local"
 description: "Manage TADO devices locally via HomeKit bridge"
 url: "https://github.com/VVlasy/hassio-tado-local"
@@ -34,4 +34,5 @@ schema:
   bridge_ip: str
   pin: str
   event_stale_timeout: "int(0,)?"
+  purge_history_days: "int(7,)?"
 image: ghcr.io/vvlasy/tado_local_{arch}

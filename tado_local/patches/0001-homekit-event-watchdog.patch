@@ -1,32 +1,22 @@
-From e07b910a3e77ebf668a148145c52145e7ca1b237 Mon Sep 17 00:00:00 2001
-From: Victor <20575526+VVlasy@users.noreply.github.com>
-Date: Tue, 27 Oct 2026 15:24:26 +0000
-Subject: [PATCH] Recover HomeKit event stream when it goes quiet
+From 9c17c11d9c88fd9c1d562978e5703e8640eda051 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 9 Dec 2026 23:46:08 +0000
+Subject: [PATCH 1/3] HomeKit event watchdog (multi-pairing)
 
-Temperatures only arrive as HomeKit push events. If the subscription dies
-silently (or aiohomekit sets supports_subscribe=False after a disconnect
-during resubscribe), temperatures freeze while /status still reports
-connected.
-
-Add a watchdog: after --event-stale-timeout seconds (default 3600, 0
-disables) without events, resubscribe; if still quiet a window later, drop
-the transport so aiohomekit reconnects, re-verifies and resubscribes. Each
-step also polls once to catch up. /status gains events_stale and a
-homekit_events block (last_event_at, seconds_since_last_event, recovery
-counters).
 ---
- tado_local/__main__.py       |   4 +-
- tado_local/api.py            | 136 +++++++++++++++++++++++++++++++-
+ tado_local/__main__.py       |   6 +-
+ tado_local/api.py            | 154 ++++++++++++++++++++++++++++++-
  tado_local/routes.py         |   2 +
- tests/test_event_watchdog.py | 149 +++++++++++++++++++++++++++++++++++
- 4 files changed, 289 insertions(+), 2 deletions(-)
+ tests/test_event_watchdog.py | 171 +++++++++++++++++++++++++++++++++++
+ tests/test_routes.py         |   2 +
+ 5 files changed, 333 insertions(+), 2 deletions(-)
  create mode 100644 tests/test_event_watchdog.py
 
 diff --git a/tado_local/__main__.py b/tado_local/__main__.py
-index 57d6ac3..0085521 100644
+index 5f34052..67316b3 100644
 --- a/tado_local/__main__.py
 +++ b/tado_local/__main__.py
-@@ -93,7 +93,7 @@ async def run_server(args):
+@@ -94,7 +94,7 @@ async def run_server(args):
              raise
  
          # Initialize the API with database path
@@ -34,36 +24,39 @@ index 57d6ac3..0085521 100644
 +        tado_api = TadoLocalAPI(str(db_path), event_stale_timeout=args.event_stale_timeout)
  
          # Initialize Tado Cloud API (always enabled)
-         cloud_api = TadoCloudAPI(str(db_path), tado_api=tado_api)
-@@ -407,6 +407,8 @@ API Endpoints:
-                        help="HomeKit PIN for initial pairing (XXX-XX-XXX format)")
-     parser.add_argument("--port", type=int, default=4407,
-                        help="Port for REST API server (default: 4407)")
-+    parser.add_argument("--event-stale-timeout", type=float, default=3600,
-+                       help="Seconds without HomeKit events before resubscribing, then reconnecting (default: 3600, 0 disables)")
-     parser.add_argument("--clear-pairings", action="store_true",
-                        help="Clear all existing pairings from database before starting")
-     parser.add_argument("--verbose", action="store_true",
+         cloud_api = TadoCloudAPI(str(db_path), tado_api=tado_api, purge_history_days=args.purgehistory)
+@@ -439,6 +439,10 @@ API Endpoints:
+             "--port", type=int, default=4407,
+             help="Port for REST API server (default: 4407)"
+         )
++    parser.add_argument(
++            "--event-stale-timeout", type=float, default=3600,
++            help="Seconds without HomeKit events before resubscribing, then reconnecting (default: 3600, 0 disables)"
++        )
+     parser.add_argument(
+             "--clear-pairings", action="store_true",
+             help="Clear all existing pairings from database before starting"
 diff --git a/tado_local/api.py b/tado_local/api.py
-index e0a3615..6c0efc7 100644
+index 78c7706..bc6699a 100644
 --- a/tado_local/api.py
 +++ b/tado_local/api.py
 @@ -43,7 +43,7 @@ class TadoLocalAPI:
-     characteristic_iid_map : Dict[tuple[int, str], int]
-     device_to_characteristics : Dict[int, List[tuple[int, int, str]]]  # device_id -> [(aid, iid, char_type)]
+     characteristic_iid_map: Dict[tuple[int, str], int]
+     device_to_characteristics: Dict[int, List[tuple[int, int, str]]]  # device_id -> [(aid, iid, char_type)]
  
 -    def __init__(self, db_path: str):
 +    def __init__(self, db_path: str, event_stale_timeout: float = 3600):
          self.pairing: Optional[IpPairing] = None
-         self.accessories_cache = []
-         self.accessories_dict = {}
-@@ -67,6 +67,17 @@ class TadoLocalAPI:
-         # Scheduler service
-         self.scheduler_service: Optional[Any] = None
+         self.extra_pairings: List[IpPairing] = []
+         self.aid_to_pairing: Dict[int, IpPairing] = {}
+@@ -68,6 +68,18 @@ class TadoLocalAPI:
+         self.window_close_timers: Dict[int, asyncio.Task] = {}
+         self.is_shutting_down = False
  
-+        # HomeKit event stream health. Temperatures only arrive as push events,
-+        # so a silently dead subscription freezes them while /status still
-+        # looks fine. The watchdog resubscribes, then reconnects.
++        # HomeKit event stream health. Temperatures arrive as push events and
++        # bridge reads are cached for hours, so a silently dead subscription
++        # freezes them while /status still looks fine. The watchdog
++        # resubscribes, then reconnects.
 +        self.event_stale_timeout = event_stale_timeout  # seconds, 0 disables
 +        self.events_active = False
 +        self.last_event_time: Optional[float] = None
@@ -72,13 +65,13 @@ index e0a3615..6c0efc7 100644
 +        self.recovery_attempts = 0  # attempts in the current stale episode
 +        self.recovery_count = 0  # attempts since start
 +
-     async def initialize(self, pairing: IpPairing):
-         """Initialize the API with a HomeKit pairing."""
+     async def initialize(self, pairing: IpPairing, *, extra_pairings: Optional[List[IpPairing]] = None):
+         """Initialize the API with a HomeKit pairing and optional standalone accessories."""
          self.pairing = pairing
-@@ -361,6 +372,12 @@ class TadoLocalAPI:
-             await self.setup_polling_system()
-         else:
-             logger.info("Events active, skipping polling (would just hit 3-hour cache)")
+@@ -367,6 +379,12 @@ class TadoLocalAPI:
+         await self.setup_polling_system()
+         if events_active:
+             logger.info("Events active; polling enabled as safety net for silent devices")
 +            self.events_active = True
 +            self.last_event_time = time.time()
 +            if self.event_stale_timeout > 0:
@@ -87,19 +80,19 @@ index e0a3615..6c0efc7 100644
 +                logger.info(f"Event watchdog started (stale after {self.event_stale_timeout:.0f}s without events)")
  
      async def setup_persistent_events(self):
-         """Set up persistent event subscriptions to all event characteristics."""
-@@ -371,6 +388,10 @@ class TadoLocalAPI:
-             def event_callback(update_data : dict[tuple[int, int], dict]):
-                 """Handle ALL HomeKit characteristic updates."""
-                 logger.debug(f"Event callback received update: {update_data}")
-+                # aiohomekit sends an empty update when a connection is (re)made
-+                if update_data:
-+                    self.last_event_time = time.time()
-+                    self.recovery_attempts = 0
-                 for k, v in update_data.items():
-                     asyncio.create_task(self.handle_change(k[0], k[1], v, source="EVENT"))
+         """Set up persistent event subscriptions across all pairings (bridge + standalone)."""
+@@ -376,6 +394,10 @@ class TadoLocalAPI:
+             def _make_event_callback(source_label: str):
+                 def event_callback(update_data: dict[tuple[int, int], dict]):
+                     logger.debug(f"Event ({source_label}) received: {update_data}")
++                    # aiohomekit sends an empty update when a connection is (re)made
++                    if update_data:
++                        self.last_event_time = time.time()
++                        self.recovery_attempts = 0
+                     for k, v in update_data.items():
+                         asyncio.create_task(self.handle_change(k[0], k[1], v, source="EVENT"))
  
-@@ -755,6 +776,119 @@ class TadoLocalAPI:
+@@ -836,6 +858,136 @@ class TadoLocalAPI:
          except Exception as e:
              logger.debug(f"Error broadcasting state change: {e}")
  
@@ -107,10 +100,11 @@ index e0a3615..6c0efc7 100644
 +        """Health of the HomeKit event stream, for /status."""
 +        now = time.time()
 +        since = now - self.last_event_time if self.last_event_time else None
++        pairings = self._subscribed_pairings()
 +        return {
 +            "events_active": self.events_active,
-+            "connected": bool(self.pairing and self.pairing.is_connected),
-+            "supports_subscribe": bool(self.pairing and self.pairing.supports_subscribe),
++            "connected": bool(pairings) and all(p.is_connected for p, _ in pairings),
++            "supports_subscribe": bool(pairings) and all(p.supports_subscribe for p, _ in pairings),
 +            "last_event_at": self.last_event_time,
 +            "seconds_since_last_event": int(since) if since is not None else None,
 +            "stale_timeout": self.event_stale_timeout,
@@ -126,6 +120,17 @@ index e0a3615..6c0efc7 100644
 +        if not self.events_active or self.event_stale_timeout <= 0 or not self.last_event_time:
 +            return False
 +        return (now or time.time()) - self.last_event_time > self.event_stale_timeout
++
++    def _subscribed_pairings(self) -> List[tuple]:
++        """(pairing, subscribed characteristics) for every pairing with subscriptions."""
++        result = []
++        for pairing in [self.pairing] + self.extra_pairings:
++            if pairing is None:
++                continue
++            chars = self.pairing_subscriptions.get(id(pairing))
++            if chars:
++                result.append((pairing, chars))
++        return result
 +
 +    async def event_watchdog_loop(self):
 +        """Recover the HomeKit event stream when it goes quiet.
@@ -147,7 +152,8 @@ index e0a3615..6c0efc7 100644
 +
 +    async def check_event_stream(self):
 +        """Run one watchdog check and, if needed, one recovery step."""
-+        if not self.pairing or not self.subscribed_characteristics:
++        pairings = self._subscribed_pairings()
++        if not pairings:
 +            return
 +
 +        now = time.time()
@@ -155,9 +161,11 @@ index e0a3615..6c0efc7 100644
 +        # aiohomekit permanently disables push (supports_subscribe = False) if a
 +        # (re)subscribe hits a disconnect. Events then never come back on their
 +        # own, so treat this as stale right away.
-+        if not self.pairing.supports_subscribe:
-+            logger.warning("aiohomekit disabled push subscriptions for this session; re-enabling")
-+            self.pairing.supports_subscribe = True
++        disabled = [p for p, _ in pairings if not p.supports_subscribe]
++        if disabled:
++            logger.warning(f"aiohomekit disabled push subscriptions on {len(disabled)} pairing(s); re-enabling")
++            for p in disabled:
++                p.supports_subscribe = True
 +        elif not self.is_event_stream_stale(now):
 +            return
 +        elif self.last_recovery_time and now - self.last_recovery_time < self.event_stale_timeout:
@@ -171,28 +179,30 @@ index e0a3615..6c0efc7 100644
 +        if self.recovery_attempts == 1:
 +            self.last_recovery_action = "resubscribe"
 +            logger.warning(f"No HomeKit events for {quiet}s, resubscribing to {len(self.subscribed_characteristics)} characteristics")
-+            ok = await self._resubscribe()
-+            if not ok:
++            failed = [(p, c) for p, c in pairings if not await self._resubscribe(p, c)]
++            if failed:
 +                self.last_recovery_action = "reconnect"
-+                logger.warning("Resubscribe failed, forcing reconnect")
-+                await self._force_reconnect()
++                logger.warning(f"Resubscribe failed on {len(failed)} pairing(s), forcing reconnect")
++                for p, _ in failed:
++                    await self._force_reconnect(p)
 +        else:
 +            self.last_recovery_action = "reconnect"
 +            logger.warning(f"Still no HomeKit events for {quiet}s (attempt {self.recovery_attempts}), forcing reconnect")
-+            await self._force_reconnect()
++            for p, _ in pairings:
++                await self._force_reconnect(p)
 +
 +        # Pick up whatever changed while events were missing. Reads may come
 +        # from the bridge cache, so this is a catch-up, not a replacement for events.
 +        await self._poll_characteristics(self.subscribed_characteristics, "WATCHDOG-POLL")
 +
-+    async def _resubscribe(self) -> bool:
-+        """Send ev=true for all tracked characteristics again."""
++    async def _resubscribe(self, pairing, chars) -> bool:
++        """Send ev=true for the pairing's tracked characteristics again."""
 +        try:
-+            status = await self.pairing.subscribe(self.subscribed_characteristics)
++            status = await pairing.subscribe(chars)
 +        except Exception as e:
 +            logger.warning(f"Resubscribe error: {e}")
 +            return False
-+        if not self.pairing.supports_subscribe:
++        if not pairing.supports_subscribe:
 +            return False
 +        rejected = {k: v for k, v in (status or {}).items() if v.get("status") != 0}
 +        if rejected:
@@ -200,19 +210,19 @@ index e0a3615..6c0efc7 100644
 +            return False
 +        return True
 +
-+    async def _force_reconnect(self):
++    async def _force_reconnect(self, pairing):
 +        """Drop the transport so aiohomekit reconnects and resubscribes.
 +
 +        pairing.close() is not used: it marks the connection closed for good.
 +        Closing the transport takes aiohomekit's normal connection-lost path,
 +        which reconnects, runs pair-verify and resubscribes everything.
 +        """
-+        connection = self.pairing.connection
++        connection = pairing.connection
 +        if connection.transport:
 +            connection.transport.close()
 +        try:
 +            await asyncio.wait_for(connection.ensure_connection(), timeout=30)
-+            logger.info("Reconnected to HomeKit bridge")
++            logger.info("Reconnected to HomeKit")
 +        except Exception as e:
 +            logger.warning(f"Reconnect not finished yet ({e}); aiohomekit keeps retrying")
 +
@@ -220,10 +230,10 @@ index e0a3615..6c0efc7 100644
          """Setup polling system for comparison with events."""
          try:
 diff --git a/tado_local/routes.py b/tado_local/routes.py
-index fa8d4dd..a79acb5 100644
+index 5138fd1..c415bef 100644
 --- a/tado_local/routes.py
 +++ b/tado_local/routes.py
-@@ -202,6 +202,8 @@ def register_routes(app: FastAPI, get_tado_api):
+@@ -209,6 +209,8 @@ def register_routes(app: FastAPI, get_tado_api):
                  "active_listeners": len(tado_api.event_listeners),
                  "events_received": tado_api.change_tracker.get('events_received', 0),
                  "polling_changes": tado_api.change_tracker.get('polling_changes', 0),
@@ -234,10 +244,10 @@ index fa8d4dd..a79acb5 100644
  
 diff --git a/tests/test_event_watchdog.py b/tests/test_event_watchdog.py
 new file mode 100644
-index 0000000..37eaa4d
+index 0000000..4963409
 --- /dev/null
 +++ b/tests/test_event_watchdog.py
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,171 @@
 +import asyncio
 +import time
 +
@@ -291,7 +301,9 @@ index 0000000..37eaa4d
 +def make_api(tmp_path, pairing, timeout=600):
 +    api = TadoLocalAPI(str(tmp_path / "t.db"), event_stale_timeout=timeout)
 +    api.pairing = pairing
++    api.extra_pairings = []
 +    api.subscribed_characteristics = [(1, 10), (2, 10)]
++    api.pairing_subscriptions = {id(pairing): list(api.subscribed_characteristics)}
 +    api.change_tracker = {'last_values': {}, 'events_received': 0, 'polling_changes': 0}
 +    api.events_active = True
 +    api.last_event_time = time.time()
@@ -383,10 +395,43 @@ index 0000000..37eaa4d
 +    assert api.recovery_attempts == 0
 +
 +
++@pytest.mark.asyncio
++async def test_standalone_pairing_is_recovered_too(tmp_path):
++    bridge = FakePairing()
++    extra = FakePairing(subscribe_error=RuntimeError("gone"))
++    api = make_api(tmp_path, bridge)
++    api.extra_pairings = [extra]
++    api.pairing_subscriptions[id(extra)] = [(5, 10)]
++    api.last_event_time = time.time() - 700
++    await api.check_event_stream()
++    assert bridge.subscribe_calls == 1 and bridge.connection.closed_count == 0
++    assert extra.subscribe_calls == 1 and extra.connection.closed_count == 1
++    assert api.last_recovery_action == "reconnect"
++
++
++def test_unsubscribed_pairings_are_ignored(tmp_path):
++    api = make_api(tmp_path, FakePairing())
++    api.extra_pairings = [FakePairing()]
++    assert len(api._subscribed_pairings()) == 1
++
++
 +def test_timeout_zero_disables(tmp_path):
 +    api = make_api(tmp_path, FakePairing(), timeout=0)
 +    api.last_event_time = 1
 +    assert api.is_event_stream_stale() is False
+diff --git a/tests/test_routes.py b/tests/test_routes.py
+index 129ca74..3932fe4 100644
+--- a/tests/test_routes.py
++++ b/tests/test_routes.py
+@@ -71,6 +71,8 @@ def app_with_state(test_db):
+     mock_api.event_listeners = []
+     mock_api.change_tracker = {'events_received': 0, 'polling_changes': 0}
+     mock_api.cloud_api = None
++    mock_api.get_event_health = Mock(return_value={"events_active": True, "stale": False})
++    mock_api.is_event_stream_stale = Mock(return_value=False)
+ 
+     # Deterministic accessory fetch timestamp
+     fetched_at = "2026-01-29T10:00:00Z"
 -- 
 2.43.0
 

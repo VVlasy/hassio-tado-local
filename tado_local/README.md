@@ -4,7 +4,15 @@ Home Assistant add-on for managing TADO devices locally via the HomeKit bridge.
 
 ## Description
 
-This add-on runs the TadoLocal project, which provides a local REST API for controlling TADO devices without relying on cloud services. It communicates directly with your TADO bridge using the HomeKit protocol. The application source is downloaded at image build time — see `Dockerfile` for the upstream source it pulls.
+This add-on runs the TadoLocal project, which provides a local REST API for controlling TADO devices without relying on cloud services. It communicates directly with your TADO bridge using the HomeKit protocol. The application source is downloaded at image build time from [AmpScm/TadoLocal](https://github.com/AmpScm/TadoLocal), pinned to a commit (`TADOLOCAL_REF` in `Dockerfile`), and the fixes in `patches/` are applied on top. The build fails if a patch stops applying.
+
+Local patches:
+
+| Patch | What it does |
+|-------|--------------|
+| `0001-homekit-event-watchdog` | Resubscribes, then reconnects, when HomeKit push events stop arriving (bridge and standalone accessories). Adds `homekit_events` to `/status`. |
+| `0002-energy-iq-meter-readings` | `GET`/`POST /energyiq/meter-readings` for Tado Energy IQ meter readings. |
+| `0003-db-compat-required-columns` | Adds the columns this version needs to a database created by another TadoLocal branch (e.g. the earlier `rajeevan/auto-mode-schedule` build), whatever its schema version. |
 
 Supported architectures: `amd64` and `aarch64`. Images are published to
 `ghcr.io/vvlasy/tado_local_amd64` and `ghcr.io/vvlasy/tado_local_aarch64`.
@@ -50,6 +58,7 @@ Supported architectures: `amd64` and `aarch64`. Images are published to
 | `bridge_ip` | Yes | IP address of your TADO bridge on the local network |
 | `pin` | Yes | HomeKit pairing PIN (format: XXX-XX-XXX) |
 | `event_stale_timeout` | No | Seconds without HomeKit events before the add-on resubscribes, then reconnects (default `3600`, `0` disables). See `patches/`. |
+| `purge_history_days` | No | Delete device history older than this many days (minimum `7`). Unset keeps all history. |
 
 ### Finding Your Bridge IP and PIN
 

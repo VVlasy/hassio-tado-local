@@ -12,6 +12,12 @@ PIN=$(bashio::config 'pin')
 STATE_DB=$(bashio::config 'state_db')
 EVENT_STALE_TIMEOUT=$(bashio::config 'event_stale_timeout' 3600)
 
+EXTRA_ARGS=()
+if bashio::config.has_value 'purge_history_days'; then
+    EXTRA_ARGS+=(--purgehistory "$(bashio::config 'purge_history_days')")
+    bashio::log.info "Purging device history older than $(bashio::config 'purge_history_days') days"
+fi
+
 # Validate required configuration
 if [ -z "$BRIDGE_IP" ]; then
     bashio::log.error "bridge_ip is required but not set"
@@ -38,4 +44,5 @@ python3 -u -m tado_local \
     --state "${STATE_DB}" \
     --bridge-ip "${BRIDGE_IP}" \
     --pin "${PIN}" \
-    --event-stale-timeout "${EVENT_STALE_TIMEOUT}"
+    --event-stale-timeout "${EVENT_STALE_TIMEOUT}" \
+    "${EXTRA_ARGS[@]}"

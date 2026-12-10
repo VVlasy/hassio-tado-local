@@ -1,0 +1,99 @@
+From 15eecdfe355bfca8527cb6efe5b1d8e639c63bcf Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 9 Dec 2026 23:46:09 +0000
+Subject: [PATCH 3/3] DB compat: add required columns regardless of
+ user_version
+
+---
+ tado_local/database.py  | 27 +++++++++++++++++++++++++++
+ tests/test_db_compat.py | 33 +++++++++++++++++++++++++++++++++
+ 2 files changed, 60 insertions(+)
+ create mode 100644 tests/test_db_compat.py
+
+diff --git a/tado_local/database.py b/tado_local/database.py
+index 5dc6ee2..37a18de 100644
+--- a/tado_local/database.py
++++ b/tado_local/database.py
+@@ -160,6 +160,32 @@ CREATE INDEX IF NOT EXISTS idx_cloud_cache_expiry ON tado_cloud_cache(home_id, e
+ """
+ 
+ 
++# Columns this codebase expects, added idempotently regardless of user_version.
++# Needed for databases created by forks that use their own user_version numbering
++# (e.g. a v4 database from another branch never runs the v3 window migration here).
++_REQUIRED_COLUMNS = (
++    ('zones', 'uuid', 'TEXT'),
++    ('zones', 'window_open_time', 'INTEGER NOT NULL DEFAULT 30'),
++    ('zones', 'window_rest_time', 'INTEGER NOT NULL DEFAULT 15'),
++    ('device_state_history', 'window', 'INTEGER NOT NULL DEFAULT 0'),
++    ('device_state_history', 'window_lastupdate', 'TIMESTAMP'),
++)
++
++
++def _ensure_columns(conn):
++    """Add any missing required column; existing tables/columns are left untouched."""
++    import uuid as _uuid
++    for table, column, decl in _REQUIRED_COLUMNS:
++        existing = {row[1] for row in conn.execute(f"PRAGMA table_info('{table}')").fetchall()}
++        if not existing or column in existing:
++            continue  # table not created yet, or column already present
++        conn.execute(f"ALTER TABLE '{table}' ADD COLUMN '{column}' {decl}")
++        if (table, column) == ('zones', 'uuid'):
++            for (zone_id,) in conn.execute("SELECT zone_id FROM zones WHERE uuid IS NULL").fetchall():
++                conn.execute("UPDATE zones SET uuid = ? WHERE zone_id = ?", (str(_uuid.uuid4()), zone_id))
++    conn.commit()
++
++
+ def ensure_schema_and_migrate(db_path: str):
+     """Ensure all schemas exist and run DB migrations using PRAGMA user_version.
+ 
+@@ -268,6 +294,7 @@ def ensure_schema_and_migrate(db_path: str):
+ 
+     # Ensure all schema scripts applied now that migrations are done
+     conn = sqlite3.connect(db_path)
++    _ensure_columns(conn)
+     _apply_script_tolerant(conn, DB_SCHEMA)
+     _apply_script_tolerant(conn, HOMEKIT_SCHEMA)
+     _apply_script_tolerant(conn, CLOUD_SCHEMA)
+diff --git a/tests/test_db_compat.py b/tests/test_db_compat.py
+new file mode 100644
+index 0000000..1b263f6
+--- /dev/null
++++ b/tests/test_db_compat.py
+@@ -0,0 +1,33 @@
++"""A database written by another fork with a higher user_version must still get our columns."""
++import sqlite3
++
++from tado_local.database import ensure_schema_and_migrate
++
++
++def _columns(db, table):
++    with sqlite3.connect(db) as conn:
++        return {row[1] for row in conn.execute(f"PRAGMA table_info('{table}')")}
++
++
++def test_foreign_v4_database_gets_window_columns(tmp_path):
++    db = str(tmp_path / "fork.db")
++    with sqlite3.connect(db) as conn:
++        conn.execute("CREATE TABLE zones (zone_id INTEGER PRIMARY KEY, name TEXT, uuid TEXT, tracked_mode INTEGER DEFAULT 1)")
++        conn.execute("CREATE TABLE device_state_history (device_id INTEGER, timestamp_bucket TEXT, current_temperature REAL)")
++        conn.execute("INSERT INTO zones (zone_id, name, uuid) VALUES (1, 'Living', 'u-1')")
++        conn.execute("PRAGMA user_version = 4")
++
++    ensure_schema_and_migrate(db)
++    ensure_schema_and_migrate(db)  # idempotent
++
++    assert {"window_open_time", "window_rest_time", "tracked_mode", "uuid"} <= _columns(db, "zones")
++    assert {"window", "window_lastupdate"} <= _columns(db, "device_state_history")
++    with sqlite3.connect(db) as conn:
++        assert conn.execute("SELECT uuid, window_open_time, window_rest_time FROM zones").fetchone() == ("u-1", 30, 15)
++        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
++
++
++def test_fresh_database_unchanged(tmp_path):
++    db = str(tmp_path / "new.db")
++    ensure_schema_and_migrate(db)
++    assert {"window_open_time", "window_rest_time"} <= _columns(db, "zones")
+-- 
+2.43.0
+
